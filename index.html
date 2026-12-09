@@ -386,6 +386,8 @@
     .song-detail { border: none; padding: 0; }
     .lyrics { background: white; color: black; }
     .chord { color: #000; font-weight: bold; }
+    #book { display: none !important; }
+    #lyrics { display: block !important; }
   }
 
   .toast {
@@ -873,6 +875,36 @@
   .audio-player .icon-play::before { content: '▶'; }
   .audio-player.playing .icon-play::before { content: '⏸'; }
 
+  /* === VISTA LIBRO (2 páginas) === */
+  .book { display: none; flex-direction: column; gap: 8px; }
+  body.book-mode .container { max-width: none; padding-bottom: 0.5rem; }
+  .book-pages {
+    flex: 1; display: flex; gap: 14px; min-height: 0;
+    cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent;
+  }
+  .book-page {
+    flex: 1 1 0; min-width: 0;
+    background: var(--surface-alt);
+    border-radius: var(--radius);
+    box-shadow: inset 0 0 0 1px var(--border);
+    padding: 14px 16px 26px;
+    font-family: var(--font-mono);
+    white-space: pre;
+    overflow-x: auto; overflow-y: hidden;
+    position: relative;
+    color: var(--text);
+  }
+  .book-page.empty { background: transparent; box-shadow: none; }
+  .book-pagenum {
+    position: absolute; bottom: 6px; right: 12px;
+    font-family: var(--font-sans); font-size: 11px; color: var(--text-soft);
+  }
+  .book-nav { display: flex; align-items: center; justify-content: center; gap: 12px; }
+  .book-nav button { min-width: 64px; justify-content: center; }
+  .book-info { font-size: 13px; font-weight: 600; color: var(--text-muted); min-width: 120px; text-align: center; }
+  .book-timer { height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
+  #book-timer-fill { height: 100%; width: 0; background: var(--accent); }
+
   /* === RESPONSIVE === */
   /* Tablet portrait y móviles grandes */
   @media (max-width: 768px) {
@@ -996,6 +1028,7 @@
             <button id="t-up" aria-label="Subir semitono">+</button>
           </div>
           <button class="notation-toggle" id="btn-notation" title="Cambiar notación">DO/RE</button>
+          <button class="notation-toggle" id="btn-view" title="Cambiar vista: desplazamiento continuo o libro a doble página">📜 Scroll</button>
           <button class="icon-only" id="zoom-out" title="Texto más pequeño">−A</button>
           <button class="icon-only" id="zoom-in" title="Texto más grande">+A</button>
           <button class="icon-only" id="btn-print" title="Imprimir">🖨</button>
@@ -1004,6 +1037,15 @@
         </div>
       </div>
       <div id="lyrics" class="lyrics"></div>
+      <div id="book" class="book">
+        <div class="book-pages" id="book-pages" title="Toca a la izquierda o a la derecha para pasar página"></div>
+        <div class="book-timer"><div id="book-timer-fill"></div></div>
+        <div class="book-nav">
+          <button id="book-prev" aria-label="Página anterior">◀</button>
+          <span class="book-info" id="book-info"></span>
+          <button id="book-next" aria-label="Página siguiente">▶</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -2321,6 +2363,7 @@ Después de un invierno malo`
     document.getElementById('list-view').classList.remove('active');
     document.getElementById('detail-view').classList.add('active');
     window.scrollTo(0, 0);
+    if (viewMode === 'book') { bookPages = []; bookIndex = 0; buildBook(); }
   }
 
   function updateLyrics() {
@@ -2329,6 +2372,7 @@ Después de un invierno malo`
     const el = document.getElementById('lyrics');
     el.innerHTML = renderLyrics(song.content, transpose, notation);
     el.className = 'lyrics size-' + zoomLevel;
+    if (viewMode === 'book') buildBook();
   }
 
   function updateNotationBtn() {
@@ -2461,11 +2505,18 @@ Después de un invierno malo`
   function startPlay() {
     if (isPlaying) return;
     isPlaying = true;
-    document.body.classList.add('playing');
     const btn = document.getElementById('btn-play');
     btn.textContent = '⏸';
     btn.classList.add('playing');
-    btn.setAttribute('aria-label', 'Pausar auto-scroll');
+    btn.setAttribute('aria-label', 'Pausar');
+    if (viewMode === 'book') {
+      // En vista libro: temporizador de paso de página
+      if (bookIndex + pagesPerSpread() >= bookPages.length) bookIndex = 0, renderSpread();
+      bookTimerStart = performance.now();
+      animationId = requestAnimationFrame(bookStep);
+      return;
+    }
+    document.body.classList.add('playing');
     lastTimestamp = null;
     scrollAccumulator = 0;
     animationId = requestAnimationFrame(scrollStep);
@@ -2483,6 +2534,8 @@ Después de un invierno malo`
       cancelAnimationFrame(animationId);
       animationId = null;
     }
+    const fill = document.getElementById('book-timer-fill');
+    if (fill) fill.style.width = '0';
   }
 
   function togglePlay() {
@@ -2519,11 +2572,253 @@ Después de un invierno malo`
   }
 
   function changeSpeed(delta) {
+    if (viewMode === 'book') {
+      pageSeconds = Math.max(5, Math.min(300, pageSeconds + delta));
+      saveViewPrefs();
+      updateSpeedLabel();
+      return;
+    }
     scrollSpeed = Math.max(5, Math.min(150, scrollSpeed + delta));
     document.getElementById('speed-val').textContent = scrollSpeed;
     saveSpeed();
   }
 
+
+  // --- Vista libro (doble página) ---
+  let viewMode = 'scroll';   // 'scroll' | 'book'
+  let pageSeconds = 20;      // segundos por doble página en modo libro
+  let bookPages = [];        // cada página = array de líneas de texto
+  let bookIndex = 0;         // índice de la primera página visible
+  let bookTimerStart = 0;
+  let bookFont = 15;
+
+  function loadViewPrefs() {
+    try {
+      const v = localStorage.getItem('cancionero_view');
+      if (v === 'book' || v === 'scroll') viewMode = v;
+      const s = parseInt(localStorage.getItem('cancionero_pagesec'), 10);
+      if (!isNaN(s) && s >= 5 && s <= 300) pageSeconds = s;
+    } catch (e) {}
+  }
+  function saveViewPrefs() {
+    try {
+      localStorage.setItem('cancionero_view', viewMode);
+      localStorage.setItem('cancionero_pagesec', String(pageSeconds));
+    } catch (e) {}
+  }
+  function pagesPerSpread() { return window.innerWidth >= 700 ? 2 : 1; }
+
+  function updateSpeedLabel() {
+    document.getElementById('speed-val').textContent = viewMode === 'book' ? pageSeconds + 's' : scrollSpeed;
+    document.querySelector('.autoscroll-box').title = viewMode === 'book'
+      ? 'Pasar página automáticamente (segundos por página doble)'
+      : 'Auto-scroll (espacio para pausar)';
+    document.getElementById('speed-down').setAttribute('aria-label', viewMode === 'book' ? 'Menos segundos' : 'Más lento');
+    document.getElementById('speed-up').setAttribute('aria-label', viewMode === 'book' ? 'Más segundos' : 'Más rápido');
+  }
+
+  function applyViewMode() {
+    const isBook = viewMode === 'book';
+    document.body.classList.toggle('book-mode', isBook);
+    document.getElementById('btn-view').textContent = isBook ? '📖 Libro' : '📜 Scroll';
+    document.getElementById('lyrics').style.display = isBook ? 'none' : '';
+    document.getElementById('book').style.display = isBook ? 'flex' : 'none';
+    updateSpeedLabel();
+    if (isBook) { bookIndex = 0; window.scrollTo(0, 0); buildBook(); }
+  }
+
+  function toggleView() {
+    stopPlay();
+    viewMode = viewMode === 'book' ? 'scroll' : 'book';
+    saveViewPrefs();
+    applyViewMode();
+    toast(viewMode === 'book' ? 'Vista libro (doble página)' : 'Vista desplazamiento');
+  }
+
+  // Reparte las líneas en páginas sin separar un acorde de su verso
+  function paginate(lines, perPage) {
+    // Estrofas = bloques separados por líneas vacías
+    const stanzas = [];
+    let cur = [];
+    lines.forEach(l => {
+      if (!l.trim()) { if (cur.length) { stanzas.push(cur); cur = []; } }
+      else cur.push(l);
+    });
+    if (cur.length) stanzas.push(cur);
+    // Un bloque que solo tiene acordes va siempre con la estrofa siguiente
+    for (let k = stanzas.length - 2; k >= 0; k--) {
+      if (stanzas[k].every(l => isChordLine(l))) {
+        stanzas.splice(k, 2, stanzas[k].concat([''], stanzas[k + 1]));
+      }
+    }
+
+    const pages = [];
+    let page = [];
+    const room = () => perPage - page.length;
+    stanzas.forEach(st => {
+      const need = st.length + (page.length ? 1 : 0);
+      if (need <= room()) {
+        if (page.length) page.push('');
+        page.push(...st);
+        return;
+      }
+      if (st.length <= perPage) {
+        if (page.length) pages.push(page);
+        page = st.slice();
+        return;
+      }
+      // Estrofa más larga que una página: partir sin dejar un acorde huérfano
+      if (page.length && room() < 5) { pages.push(page); page = []; }
+      if (page.length) page.push('');
+      let i = 0;
+      while (i < st.length) {
+        let take = room();
+        if (take <= 0) { pages.push(page); page = []; take = perPage; }
+        let end = Math.min(st.length, i + take);
+        if (end < st.length && isChordLine(st[end - 1])) {
+          if (end - 1 > i) end--;
+          else { pages.push(page); page = []; continue; }
+        }
+        page.push(...st.slice(i, end));
+        i = end;
+        if (i < st.length) { pages.push(page); page = []; }
+      }
+    });
+    if (page.length) pages.push(page);
+    return pages.length ? pages : [[]];
+  }
+
+  function buildBook() {
+    if (viewMode !== 'book') return;
+    const song = songs.find(s => s.id === currentId);
+    const pagesEl = document.getElementById('book-pages');
+    const book = document.getElementById('book');
+    if (!song || !document.getElementById('detail-view').classList.contains('active')) return;
+
+    // Altura disponible: lo que queda de pantalla bajo la cabecera
+    const hdr = document.querySelector('.detail-header');
+    const avail = Math.max(260, window.innerHeight - hdr.getBoundingClientRect().bottom - 44);
+    book.style.height = avail + 'px';
+
+    const per = pagesPerSpread();
+    const gap = 14;
+    const pageW = (pagesEl.clientWidth - gap * (per - 1)) / per - 32; // menos padding
+    const pageH = pagesEl.clientHeight - 40;
+    if (pageW <= 0 || pageH <= 0) return;
+
+    // Tamaño de letra según el zoom; se reduce si la línea más larga no cabe
+    const lyrEl = document.getElementById('lyrics');
+    lyrEl.className = 'lyrics size-' + zoomLevel;
+    let fs = parseFloat(getComputedStyle(lyrEl).fontSize) || 15;
+    let lines = song.content.replace(/\s+$/, '').split('\n');
+    const plainOf = t => renderLyrics(t, transpose, notation).replace(/<[^>]+>/g, '')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+$/, '');
+    // Líneas de acordes "sueltas" (intros, instrumentales): no van alineadas con letra,
+    // así que se pueden partir en vez de encoger toda la página
+    const isLoose = (i) => isChordLine(lines[i]) && !(lines[i + 1] && lines[i + 1].trim() && !isChordLine(lines[i + 1]) && !/^\[.*\]$/.test(lines[i + 1].trim()));
+    let maxLen = 1;
+    lines.forEach((l, i) => { if (!isLoose(i)) maxLen = Math.max(maxLen, plainOf(l).length); });
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = fs + 'px ' + getComputedStyle(lyrEl).fontFamily;
+    const cw0 = ctx.measureText('MMMMMMMMMM').width / 10;
+    if (maxLen * cw0 > pageW) fs = Math.max(10, Math.floor(fs * pageW / (maxLen * cw0) * 10) / 10);
+    const allowed = Math.max(10, Math.floor(pageW / (cw0 * fs / parseFloat(getComputedStyle(lyrEl).fontSize))));
+    const split = [];
+    lines.forEach((l, i) => {
+      const len = plainOf(l).length;
+      if (isLoose(i) && len > allowed) {
+        const toks = l.trim().split(/\s+/);
+        const chunks = Math.ceil(len / allowed);
+        const per = Math.ceil(toks.length / chunks);
+        for (let k = 0; k < toks.length; k += per) split.push(toks.slice(k, k + per).join('  '));
+      } else split.push(l);
+    });
+    lines = split;
+    bookFont = fs;
+    const lh = fs * 1.55;
+    const perPage = Math.max(4, Math.floor(pageH / lh));
+
+    const oldFrac = bookPages.length ? bookIndex / bookPages.length : 0;
+    bookPages = paginate(lines, perPage);
+    bookIndex = Math.round(oldFrac * bookPages.length / per) * per;
+    if (bookIndex >= bookPages.length) bookIndex = Math.max(0, bookPages.length - per);
+    bookIndex -= bookIndex % per;
+    renderSpread();
+  }
+
+  function renderSpread() {
+    const per = pagesPerSpread();
+    const pagesEl = document.getElementById('book-pages');
+    let html = '';
+    for (let k = 0; k < per; k++) {
+      const idx = bookIndex + k;
+      if (idx < bookPages.length) {
+        html += '<div class="book-page" style="font-size:' + bookFont + 'px;line-height:1.55">'
+          + renderLyrics(bookPages[idx].join('\n'), transpose, notation)
+          + '<span class="book-pagenum">' + (idx + 1) + '</span></div>';
+      } else {
+        html += '<div class="book-page empty"></div>';
+      }
+    }
+    pagesEl.innerHTML = html;
+    const last = Math.min(bookPages.length, bookIndex + per);
+    const first = bookIndex + 1;
+    document.getElementById('book-info').textContent =
+      (last > first ? 'Págs. ' + first + '–' + last : 'Pág. ' + first) + ' de ' + bookPages.length;
+    document.getElementById('book-prev').disabled = bookIndex === 0;
+    document.getElementById('book-next').disabled = bookIndex + per >= bookPages.length;
+  }
+
+  function bookNext() {
+    const per = pagesPerSpread();
+    if (bookIndex + per >= bookPages.length) return false;
+    bookIndex += per;
+    renderSpread();
+    bookTimerStart = performance.now();
+    return true;
+  }
+  function bookPrev() {
+    const per = pagesPerSpread();
+    if (bookIndex === 0) return false;
+    bookIndex = Math.max(0, bookIndex - per);
+    renderSpread();
+    bookTimerStart = performance.now();
+    return true;
+  }
+
+  function bookStep(ts) {
+    if (!isPlaying) return;
+    const total = pageSeconds * 1000;
+    const elapsed = ts - bookTimerStart;
+    document.getElementById('book-timer-fill').style.width = Math.min(100, elapsed / total * 100) + '%';
+    if (elapsed >= total) {
+      if (!bookNext()) { stopPlay(); toast('Fin de la canción'); return; }
+    }
+    animationId = requestAnimationFrame(bookStep);
+  }
+
+  document.getElementById('btn-view').addEventListener('click', toggleView);
+  document.getElementById('book-prev').addEventListener('click', () => bookPrev());
+  document.getElementById('book-next').addEventListener('click', () => bookNext());
+  // Tocar la mitad izquierda = atrás, mitad derecha = adelante
+  document.getElementById('book-pages').addEventListener('click', (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    if (e.clientX - r.left < r.width / 2) bookPrev(); else bookNext();
+  });
+  // Deslizar el dedo en móvil/tablet
+  let touchX = null;
+  document.getElementById('book-pages').addEventListener('touchstart', (e) => { touchX = e.touches[0].clientX; }, { passive: true });
+  document.getElementById('book-pages').addEventListener('touchend', (e) => {
+    if (touchX === null) return;
+    const dx = e.changedTouches[0].clientX - touchX;
+    touchX = null;
+    if (Math.abs(dx) > 50) { e.preventDefault(); if (dx < 0) bookNext(); else bookPrev(); }
+  });
+  let resizeT = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeT);
+    resizeT = setTimeout(() => { if (viewMode === 'book') buildBook(); }, 150);
+  });
 
   document.getElementById('search').addEventListener('input', renderList);
   document.getElementById('btn-new').addEventListener('click', () => openModal(null));
@@ -2598,6 +2893,8 @@ Después de un invierno malo`
     if (!document.getElementById('detail-view').classList.contains('active')) return;
 
     if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+    else if (viewMode === 'book' && (e.key === 'ArrowRight' || e.key === 'PageDown')) { e.preventDefault(); bookNext(); }
+    else if (viewMode === 'book' && (e.key === 'ArrowLeft' || e.key === 'PageUp')) { e.preventDefault(); bookPrev(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); changeSpeed(5); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); changeSpeed(-5); }
     else if (e.key === '+' || e.key === '=') { changeSpeed(5); }
@@ -4544,6 +4841,8 @@ E|-----------------------
   loadProgress();
   loadExerciseProgress();
   loadSpeed();
+  loadViewPrefs();
+  applyViewMode();
   updateNotationBtn();
   renderList();
   // Restaurar modo previo
